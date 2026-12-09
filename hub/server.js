@@ -23,7 +23,16 @@ const CONFIG_FILE = path.join(ROOT, 'config.json');
 if (!fs.existsSync(CONFIG_FILE)) fs.copyFileSync(path.join(ROOT, 'config.example.json'), CONFIG_FILE);
 const config = readJSON(CONFIG_FILE, {});
 const PORT = config.port || 8787;
-const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
+const LOG_FILE = path.join(DATA, 'hub.log');
+const log = (...a) => {
+  const line = new Date().toISOString().slice(0, 19).replace('T', ' ') + ' ' + a.join(' ');
+  try { console.log(line); } catch {}
+  try { fs.appendFileSync(LOG_FILE, line + '\n'); } catch {}
+};
+// never let one bad moment stop the hub
+process.on('uncaughtException', e => log('error (kept running):', e && e.stack || e));
+process.on('unhandledRejection', e => log('error (kept running):', e && e.message || e));
+process.stdout.on('error', () => {});
 
 // ---------------------------------------------------------------- shared state
 const state = {

@@ -29,6 +29,9 @@ public static class RoomInput {
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+  // keeps the pc from going to sleep while the hub runs. the screen can still turn off.
+  public static void KeepAwake() { SetThreadExecutionState(0x80000001); }
 
   static void Send(INPUT[] a) { SendInput((uint)a.Length, a, Marshal.SizeOf(typeof(INPUT))); }
   static INPUT M(int dx, int dy, uint data, uint flags) { var i = new INPUT(); i.type = 0; i.u.mi.dx = dx; i.u.mi.dy = dy; i.u.mi.mouseData = data; i.u.mi.dwFlags = flags; return i; }
@@ -69,6 +72,7 @@ public static class RoomInput {
 
 function Say($t) { [Console]::Out.WriteLine($t); [Console]::Out.Flush() }
 function Report-Volume { try { Say ("vol {0:0.00}" -f [RoomInput]::GetVolume()) } catch { } }
+[RoomInput]::KeepAwake()
 Report-Volume
 while ($true) {
   $line = [Console]::In.ReadLine()
