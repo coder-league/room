@@ -246,11 +246,21 @@ pollWeather(); setInterval(pollWeather, 10 * 60 * 1000);
 //  main:    the launcher and normal sites
 //  youtube: youtube's tv version (big, made for a remote)
 //  netflix: netflix drawn 1.6x bigger so it reads from bed
-const XBOX_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; Xbox; Xbox Series X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.82 Safari/537.36 Edge/20.02';
+// youtube only serves its tv version to tvs and consoles, so the youtube window says it is one.
+// if youtube rejects one identity, the hub tries the next and remembers the one that worked.
+const TV_UAS = [
+  'Mozilla/5.0 (PS4; Leanback Shell) Gecko/20100101 Firefox/65.0 LeanbackShell/01.00.01.75 Sony PS4/ (PS4, , no, CH)',
+  'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.0 Safari/537.36 Cobalt/21.lts.2.289852-gold (unlike Gecko) v8/8.8.278.8-jit gles Starboard/12, Samsung_TV_2021/1.0 (Samsung, QN90A, Wired)',
+  'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; Xbox; Xbox Series X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.82 Safari/537.36 Edge/20.02',
+  'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36 WebAppManager',
+];
+const UA_FILE = path.join(DATA, 'youtube-ua.json');
+let uaIndex = readJSON(UA_FILE, { i: 0 }).i % TV_UAS.length;
 const PROFILES = {
-  main: { port: 9333, dir: 'browser', args: [] },
-  youtube: { port: 9334, dir: 'browser-youtube', args: [`--user-agent=${XBOX_UA}`] },
-  netflix: { port: 9335, dir: 'browser-netflix', args: [`--force-device-scale-factor=${config.netflixScale || 1.6}`] },
+  main: { port: 9333, dir: 'browser', args: () => [] },
+  youtube: { port: 9334, dir: 'browser-youtube', args: () => [`--user-agent=${config.youtubeUserAgent || TV_UAS[uaIndex]}`, '--disable-features=UserAgentClientHint'] },
+  netflix: { port: 9335, dir: 'browser-netflix', args: () => [`--force-device-scale-factor=${config.netflixScale || 2}`] },
 };
 const BIG = { youtube: 'https://www.youtube.com/tv', netflix: 'https://www.netflix.com/browse' };
 function profileFor(app) {
@@ -286,7 +296,7 @@ async function launchBrowser(profile, url) {
   spawn(exe, [
     `--app=${url}`, '--start-fullscreen', `--remote-debugging-port=${p.port}`,
     `--user-data-dir=${path.join(DATA, p.dir)}`, '--no-first-run', '--no-default-browser-check',
-    '--autoplay-policy=no-user-gesture-required', '--disable-features=Translate', ...p.args,
+    '--autoplay-policy=no-user-gesture-required', ...p.args(),
   ], { detached: true, stdio: 'ignore' }).unref();
   for (let i = 0; i < 40; i++) { await new Promise(r => setTimeout(r, 250)); try { if ((await cdpTargets(p.port)).length) return; } catch {} }
 }
@@ -314,6 +324,23 @@ async function showOnMonitor(url, profile = 'main') {
     await cdpRun(targets[0].webSocketDebuggerUrl, [['Page.navigate', { url }], ['Page.bringToFront']]).catch(e => log(e.message));
   }
   winCmd('focus ' + profile);
+  if (profile === 'youtube' && !config.youtubeUserAgent) checkYoutubeTv(0);
+}
+// if youtube sent us to the normal site, try the next tv identity
+async function checkYoutubeTv(tries) {
+  await new Promise(r => setTimeout(r, 4500));
+  if (activeProfile !== 'youtube') return;
+  let url = '';
+  try { const t = (await cdpTargets(PROFILES.youtube.port))[0]; url = t ? t.url : ''; } catch { return; }
+  if (/youtube\.com\/tv/.test(url)) { writeJSON(UA_FILE, { i: uaIndex }); return; }
+  if (tries >= TV_UAS.length - 1) { log('youtube would not show its tv version with any identity'); return; }
+  uaIndex = (uaIndex + 1) % TV_UAS.length;
+  log('youtube showed the normal site, trying tv identity', uaIndex + 1);
+  await closeProfile('youtube');
+  await new Promise(r => setTimeout(r, 1200));
+  await launchBrowser('youtube', BIG.youtube);
+  winCmd('focus youtube');
+  checkYoutubeTv(tries + 1);
 }
 async function browserEval(expr) {
   try { const t = (await cdpTargets(PROFILES[activeProfile].port))[0]; if (t) await cdpRun(t.webSocketDebuggerUrl, [['Runtime.evaluate', { expression: expr }]]); } catch {}
