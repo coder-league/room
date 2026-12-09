@@ -117,7 +117,7 @@ function connectHA() {
     if (m.type === 'auth_required') haWs.send(JSON.stringify({ type: 'auth', access_token: HA.token }));
     else if (m.type === 'auth_invalid') { state.ha = 'bad token'; log('home assistant: token rejected'); push(); }
     else if (m.type === 'auth_ok') {
-      state.ha = 'ok'; log('home assistant connected');
+      state.ha = 'ok'; connectHA.warned = false; log('home assistant connected');
       try {
         const all = await haSend({ type: 'get_states' });
         if (!(config.lights || []).length) {
@@ -136,7 +136,7 @@ function connectHA() {
       if (i >= 0) { state.lights[i] = lightFromEntity(ns, state.lights[i].name); push(); }
     }
   };
-  haWs.onclose = () => { if (state.ha === 'ok') log('home assistant disconnected'); state.ha = 'connecting'; push(); setTimeout(connectHA, 4000); };
+  haWs.onclose = () => { if (state.ha === 'ok') log('home assistant disconnected'); else if (!connectHA.warned) { connectHA.warned = true; log('home assistant: cannot reach ' + (HA.url || 'homeassistant.local') + ', check the url in hub/config.json'); } state.ha = 'connecting'; push(); setTimeout(connectHA, 4000); };
   haWs.onerror = () => {};
 }
 function haService(domain, service, data) {
