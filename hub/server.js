@@ -40,7 +40,7 @@ const state = {
   ha: 'connecting',      // connecting | ok | no token | error
   player: null,          // {title, artist, art, playing, device, deviceId, volume, canVolume}
   devices: [],           // spotify connect devices
-  spotify: 'not linked', // not linked | ok | error
+  spotify: 'not linked', // not linked | ok | busy
   weather: null,         // {temp, code}
   place: (config.weather && config.weather.place) || '',
   pcVolume: null,        // 0..100
@@ -174,6 +174,8 @@ const SP = config.spotify || {};
 const SP_FILE = path.join(DATA, 'spotify.json');
 const REDIRECT = `http://127.0.0.1:${PORT}/spotify/callback`;
 let sp = readJSON(SP_FILE, null);
+if (sp) state.spotify = 'ok';
+let spRaw = null, spRawAt = 0; // last answer from spotify, shared with the lyrics page
 let spVerifier = null;
 const b64url = b => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 async function spToken() {
@@ -193,7 +195,7 @@ async function spApi(p, opts = {}) {
   const t = await spToken(); if (!t) throw new Error('spotify not linked');
   const r = await fetch('https://api.spotify.com/v1' + p, Object.assign({}, opts, { headers: Object.assign({ Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, opts.headers || {}) }));
   if (r.status === 204) return null;
-  if (r.status === 429) { const wait = +r.headers.get('retry-after') || 5; spBackoff = Date.now() + wait * 1000; throw new Error('spotify rate limit'); }
+  if (r.status === 429) { const wait = +r.headers.get('retry-after') || 5; spBackoff = Date.now() + wait * 1000; if (state.spotify !== 'busy') { state.spotify = 'busy'; push(); log(`spotify says slow down, waiting ${wait}s`); } throw new Error('spotify rate limit'); }
   const text = await r.text();
   if (!r.ok) throw new Error('spotify ' + r.status + ' ' + text.slice(0, 120));
   return text ? JSON.parse(text) : null;
@@ -203,7 +205,7 @@ async function pollSpotify() {
   if (!sp || Date.now() < spBackoff) return;
   try {
     const d = await spApi('/me/player?additional_types=episode');
-    state.spotify = 'ok';
+    state.spotify = 'ok'; spRaw = d; spRawAt = Date.now();
     if (!d || !d.item) {
       state.player = d && d.device ? Object.assign(state.player || {}, { playing: false, device: d.device.name.toLowerCase(), deviceId: d.device.id }) : null;
     } else {
@@ -237,7 +239,7 @@ function spVolume(v) {
   if (volTimer) return;
   volTimer = setTimeout(() => { volTimer = null; spCommand(() => spApi('/me/player/volume?volume_percent=' + volValue, { method: 'PUT' })); }, 200);
 }
-(function loop() { pollSpotify().finally(() => setTimeout(loop, clients.size ? 1500 : 6000)); })();
+(function loop() { pollSpotify().finally(() => setTimeout(loop, clients.size ? 2000 : 8000)); })();
 
 // ---------------------------------------------------------------- weather
 async function pollWeather() {
@@ -414,6 +416,12 @@ const server = http.createServer(async (req, res) => {
     if (!/^https:\/\/i\.scdn\.co\//.test(src)) return send(res, 400, 'bad');
     try { const r = await fetch(src); res.writeHead(200, { 'Content-Type': r.headers.get('content-type') || 'image/jpeg', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'max-age=86400' }); return res.end(Buffer.from(await r.arrayBuffer())); }
     catch { return send(res, 502, 'art'); }
+  }
+  if (u.pathname === '/api/sp/player') { // the lyrics page reads the hub's copy instead of asking spotify itself
+    if (!spRaw) return send(res, 204, '');
+    const d = Object.assign({}, spRaw);
+    if (d.is_playing && d.progress_ms != null) d.progress_ms += Date.now() - spRawAt;
+    return send(res, 200, JSON.stringify(d), TYPES['.json']);
   }
   if (u.pathname === '/api/sp/token') { // for the bedside lyrics page
     try { return send(res, 200, JSON.stringify({ token: await spToken() }), TYPES['.json']); } catch (e) { return send(res, 503, JSON.stringify({ error: e.message }), TYPES['.json']); }

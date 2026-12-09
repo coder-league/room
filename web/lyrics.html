@@ -269,6 +269,7 @@ function token(){if(HUB){if(hubTok&&Date.now()<hubTok.exp)return Promise.resolve
   var a=getAuth();if(!a)return Promise.resolve(null);if(Date.now()<a.exp-30000)return Promise.resolve(a.access);return refresh()}
 function api(path,opts,retry){
   opts=opts||{};
+  if(HUB&&!opts.method&&/^\/me\/player(\/currently-playing)?\?/.test(path))return fetch('/api/sp/player');
   return token().then(function(t){
     if(!t)return {status:401,ok:false,headers:{get:function(){return null}}};
     var h=opts.headers||{};h.Authorization='Bearer '+t;opts.headers=h;

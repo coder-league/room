@@ -323,8 +323,8 @@ function musicCard({ outputs }) {
     cover.set(p && p.art ? artUrl(p.art) : null);
     const id = p ? p.id + p.title : null;
     if (id !== lastId) { lastId = id; song.classList.remove('swap'); void song.offsetWidth; if (p) song.classList.add('swap'); }
-    tt.textContent = p && p.title ? p.title : (s.spotify === 'not linked' && online ? 'spotify not linked' : 'nothing playing');
-    ar.textContent = p && p.title ? `${p.artist}, on ${p.device}` : (p && p.device ? `ready on ${p.device}` : 'pick a song on spotify');
+    tt.textContent = p && p.title ? p.title : (online && s.spotify === 'not linked' ? 'spotify not linked' : online && s.spotify === 'busy' ? 'spotify is busy' : 'nothing playing');
+    ar.textContent = p && p.title ? `${p.artist}, on ${p.device}` : (s.spotify === 'busy' ? 'back in a moment' : p && p.device ? `ready on ${p.device}` : 'pick a song on spotify');
     playBtn.textContent = p && p.playing ? 'pause' : 'play';
     vol.update();
     if (outs) {
