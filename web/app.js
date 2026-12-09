@@ -363,7 +363,7 @@ function trackpad() {
     const now = performance.now(), dx = e.clientX - p.x, dy = e.clientY - p.y, dt = Math.max(1, now - p.t);
     p.x = e.clientX; p.y = e.clientY; p.t = now; travel += Math.abs(dx) + Math.abs(dy);
     const r = pad.getBoundingClientRect(); touch.style.left = (e.clientX - r.left) + 'px'; touch.style.top = (e.clientY - r.top) + 'px';
-    if (pts.size >= 2) { acc.sy += -dy * 4 / pts.size; acc.sx += dx * 4 / pts.size; }
+    if (pts.size >= 2) { acc.sy += dy * 4 / pts.size; acc.sx += -dx * 4 / pts.size; }
     else { const speed = Math.hypot(dx, dy) / dt, gain = 1.4 + Math.min(speed * 2.2, 4); acc.x += dx * gain; acc.y += dy * gain; }
     queue();
   });
