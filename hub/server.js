@@ -192,6 +192,7 @@ async function spToken() {
   return sp.access;
 }
 async function spApi(p, opts = {}) {
+  if (Date.now() < spBackoff) throw new Error('spotify rate limit'); // asking again during a timeout makes it longer
   const t = await spToken(); if (!t) throw new Error('spotify not linked');
   const r = await fetch('https://api.spotify.com/v1' + p, Object.assign({}, opts, { headers: Object.assign({ Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, opts.headers || {}) }));
   if (r.status === 204) return null;
