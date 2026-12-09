@@ -39,6 +39,7 @@ const state = {
   recents: readJSON(path.join(DATA, 'recents.json'), []),
   bedside: Object.assign({ view: 'lyrics', bg: 'album', warmth: 40 }, readJSON(path.join(DATA, 'bedside.json'), {})),
   tv: 'home',            // home | idle | app
+  remoteMode: 'mouse',   // mouse | arrows
   tvApp: null,
 };
 
@@ -241,7 +242,21 @@ async function pollWeather() {
 pollWeather(); setInterval(pollWeather, 10 * 60 * 1000);
 
 // ---------------------------------------------------------------- the monitor browser
-const CDP_PORT = 9333;
+// Each kind of screen gets its own browser window, so it can have its own size and identity:
+//  main:    the launcher and normal sites
+//  youtube: youtube's tv version (big, made for a remote)
+//  netflix: netflix drawn 1.6x bigger so it reads from bed
+const XBOX_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; Xbox; Xbox Series X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.82 Safari/537.36 Edge/20.02';
+const PROFILES = {
+  main: { port: 9333, dir: 'browser', args: [] },
+  youtube: { port: 9334, dir: 'browser-youtube', args: [`--user-agent=${XBOX_UA}`] },
+  netflix: { port: 9335, dir: 'browser-netflix', args: [`--force-device-scale-factor=${config.netflixScale || 1.6}`] },
+};
+const BIG = { youtube: 'https://www.youtube.com/tv', netflix: 'https://www.netflix.com/browse' };
+function profileFor(app) {
+  if (config.bigScreen === false) return 'main';
+  return BIG[app.name] ? app.name : 'main';
+}
 function findBrowser() {
   if (config.browser && config.browser !== 'auto') return config.browser;
   const c = [
@@ -252,8 +267,8 @@ function findBrowser() {
   ];
   return c.find(p => fs.existsSync(p));
 }
-async function cdpTargets() {
-  const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json`, { signal: AbortSignal.timeout(800) });
+async function cdpTargets(port = PROFILES.main.port) {
+  const r = await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(800) });
   return (await r.json()).filter(t => t.type === 'page');
 }
 function cdpRun(wsUrl, calls) {
@@ -265,40 +280,56 @@ function cdpRun(wsUrl, calls) {
     ws.onerror = () => { clearTimeout(timer); rej(new Error('browser connection')); };
   });
 }
-async function launchBrowser(url) {
+async function launchBrowser(profile, url) {
   const exe = findBrowser(); if (!exe) { log('no Edge or Chrome found'); return; }
+  const p = PROFILES[profile];
   spawn(exe, [
-    `--app=${url}`, '--start-fullscreen', `--remote-debugging-port=${CDP_PORT}`,
-    `--user-data-dir=${path.join(DATA, 'browser')}`, '--no-first-run', '--no-default-browser-check',
-    '--autoplay-policy=no-user-gesture-required', '--disable-features=Translate',
+    `--app=${url}`, '--start-fullscreen', `--remote-debugging-port=${p.port}`,
+    `--user-data-dir=${path.join(DATA, p.dir)}`, '--no-first-run', '--no-default-browser-check',
+    '--autoplay-policy=no-user-gesture-required', '--disable-features=Translate', ...p.args,
   ], { detached: true, stdio: 'ignore' }).unref();
-  for (let i = 0; i < 40; i++) { await new Promise(r => setTimeout(r, 250)); try { if ((await cdpTargets()).length) return; } catch {} }
+  for (let i = 0; i < 40; i++) { await new Promise(r => setTimeout(r, 250)); try { if ((await cdpTargets(p.port)).length) return; } catch {} }
 }
-async function showOnMonitor(url) {
+async function closeProfile(profile) {
+  try {
+    const v = await (await fetch(`http://127.0.0.1:${PROFILES[profile].port}/json/version`, { signal: AbortSignal.timeout(600) })).json();
+    await cdpRun(v.webSocketDebuggerUrl, [['Browser.close']]).catch(() => {});
+  } catch {}
+}
+let activeProfile = 'main';
+async function showOnMonitor(url, profile = 'main') {
   winCmd('wake');
+  // close the big-screen windows we're not using, so only one thing is on the monitor
+  for (const name of Object.keys(PROFILES)) if (name !== 'main' && name !== profile) closeProfile(name);
+  activeProfile = profile;
+  const port = PROFILES[profile].port;
   let targets = [];
-  try { targets = await cdpTargets(); } catch {}
-  if (!targets.length) { await launchBrowser(url); targets = await cdpTargets().catch(() => []); if (targets.length) await cdpRun(targets[0].webSocketDebuggerUrl, [['Page.bringToFront']]).catch(() => {}); return; }
-  const t = targets[0];
-  // close extra tabs a site may have opened
-  for (const x of targets.slice(1)) fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${x.id}`).catch(() => {});
-  await cdpRun(t.webSocketDebuggerUrl, [['Page.navigate', { url }], ['Page.bringToFront']]).catch(e => log(e.message));
-  winCmd('focus');
+  try { targets = await cdpTargets(port); } catch {}
+  if (!targets.length) {
+    await launchBrowser(profile, url);
+    targets = await cdpTargets(port).catch(() => []);
+    if (targets.length) await cdpRun(targets[0].webSocketDebuggerUrl, [['Page.bringToFront']]).catch(() => {});
+  } else {
+    for (const x of targets.slice(1)) fetch(`http://127.0.0.1:${port}/json/close/${x.id}`).catch(() => {});
+    await cdpRun(targets[0].webSocketDebuggerUrl, [['Page.navigate', { url }], ['Page.bringToFront']]).catch(e => log(e.message));
+  }
+  winCmd('focus ' + profile);
 }
 async function browserEval(expr) {
-  try { const t = (await cdpTargets())[0]; if (t) await cdpRun(t.webSocketDebuggerUrl, [['Runtime.evaluate', { expression: expr }]]); } catch {}
+  try { const t = (await cdpTargets(PROFILES[activeProfile].port))[0]; if (t) await cdpRun(t.webSocketDebuggerUrl, [['Runtime.evaluate', { expression: expr }]]); } catch {}
 }
 const TV_URL = `http://127.0.0.1:${PORT}/tv`;
 function openApp(name) {
   const app = state.apps.find(a => a.name === name) || (/^https?:\/\//.test(name) ? { name: new URL(name).hostname.replace(/^www\./, ''), url: name } : null);
   if (!app) return;
-  state.tv = 'app'; state.tvApp = app.name; touchTv();
+  const profile = profileFor(app);
+  state.tv = 'app'; state.tvApp = app.name; state.remoteMode = profile === 'youtube' ? 'arrows' : 'mouse'; touchTv();
   state.recents = [{ name: app.name, url: app.url, at: Date.now() }, ...state.recents.filter(r => r.url !== app.url)].slice(0, 8);
   writeJSON(path.join(DATA, 'recents.json'), state.recents);
   push();
-  showOnMonitor(app.url);
+  showOnMonitor(profile === 'main' ? app.url : BIG[profile], profile);
 }
-function goHome() { state.tv = 'home'; state.tvApp = null; touchTv(); push(); showOnMonitor(TV_URL); }
+function goHome() { state.tv = 'home'; state.tvApp = null; state.remoteMode = 'mouse'; touchTv(); push(); showOnMonitor(TV_URL, 'main'); }
 let tvIdleTimer = null;
 function touchTv() {
   clearTimeout(tvIdleTimer);
@@ -321,7 +352,7 @@ function handle(m, ws) {
     case 'pcvol': state.pcVolume = m.v; push(); return winCmd('vol ' + (Math.max(0, Math.min(100, m.v)) / 100).toFixed(2));
     case 'launch': return openApp(m.app);
     case 'home': return goHome();
-    case 'browser-back': return browserEval('history.length>1?history.back():0');
+    case 'browser-back': if (activeProfile === 'youtube') { winCmd('key 27'); return; } return browserEval('history.length>1?history.back():0');
     case 'fullscreen': winCmd('key 70'); return; // the f key: full screen on netflix and youtube
     case 'move': touchTv(); return winCmd(`move ${Math.round(m.dx)} ${Math.round(m.dy)}`);
     case 'click': touchTv(); return winCmd('click ' + (m.b === 'r' ? 'r' : 'l'));

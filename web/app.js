@@ -341,9 +341,27 @@ function musicCard({ outputs }) {
 
 function trackpad() {
   const touch = h('div', { class: 'touch' });
-  const pad = h('div', { class: 'pad', 'data-noswipe': '' }, touch, h('span', { class: 'hint' }, 'drag to move, tap to click, two fingers to scroll'));
+  const hint = h('span', { class: 'hint' });
+  const pad = h('div', { class: 'pad', 'data-noswipe': '' }, touch, hint);
+  // mouse: drag moves the cursor. arrows: swipe to move between tiles, tap to select (youtube tv)
+  let mode = 'mouse', manual = null;
+  const modeBtns = ['mouse', 'arrows'].map(m => h('button', { class: 'k', onclick: () => { manual = m; setMode(m); tick(); } }, m));
+  const modeRow = h('div', { class: 'seg', style: 'grid-template-columns:1fr 1fr' }, modeBtns);
+  const playBtn = h('button', { class: 'k', onclick: () => { send({ t: mode === 'arrows' ? 'key' : 'fullscreen', k: 'playpause' }); tick(); } });
+  function setMode(m) {
+    mode = m;
+    modeBtns.forEach((b, i) => b.classList.toggle('s', ['mouse', 'arrows'][i] === m));
+    hint.textContent = m === 'arrows' ? 'swipe to move, tap to select' : 'drag to move, tap to click, two fingers to scroll';
+    playBtn.textContent = m === 'arrows' ? 'play' : 'full';
+    pad.classList.toggle('arrows', m === 'arrows');
+  }
+  setMode('mouse');
+  let lastTv = null;
+  onState(st => { if (st.tvApp !== lastTv) { lastTv = st.tvApp; manual = null; } if (!manual && st.remoteMode && st.remoteMode !== mode) setMode(st.remoteMode); });
+
   const pts = new Map();
-  let acc = { x: 0, y: 0, sx: 0, sy: 0 }, raf = 0, start = 0, travel = 0, maxPts = 0;
+  let acc = { x: 0, y: 0, sx: 0, sy: 0 }, sw = { x: 0, y: 0 }, raf = 0, start = 0, travel = 0, maxPts = 0;
+  const STEP = 64; // finger travel per arrow press
   const flush = () => {
     raf = 0;
     const mx = Math.trunc(acc.x), my = Math.trunc(acc.y);
@@ -352,9 +370,10 @@ function trackpad() {
     if (sy || sx) { send({ t: 'scroll', dy: sy, dx: sx }); acc.sy -= sy; acc.sx -= sx; }
   };
   const queue = () => { if (!raf) raf = requestAnimationFrame(flush); };
+  const arrow = k => { send({ t: 'key', k }); tick(); };
   pad.addEventListener('pointerdown', e => {
     pad.setPointerCapture(e.pointerId);
-    if (!pts.size) { start = performance.now(); travel = 0; maxPts = 0; }
+    if (!pts.size) { start = performance.now(); travel = 0; maxPts = 0; sw = { x: 0, y: 0 }; }
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now() });
     maxPts = Math.max(maxPts, pts.size);
     const r = pad.getBoundingClientRect(); touch.style.left = (e.clientX - r.left) + 'px'; touch.style.top = (e.clientY - r.top) + 'px'; touch.classList.add('on');
@@ -364,6 +383,13 @@ function trackpad() {
     const now = performance.now(), dx = e.clientX - p.x, dy = e.clientY - p.y, dt = Math.max(1, now - p.t);
     p.x = e.clientX; p.y = e.clientY; p.t = now; travel += Math.abs(dx) + Math.abs(dy);
     const r = pad.getBoundingClientRect(); touch.style.left = (e.clientX - r.left) + 'px'; touch.style.top = (e.clientY - r.top) + 'px';
+    if (mode === 'arrows') {
+      sw.x += dx; sw.y += dy;
+      // one axis at a time, so a slightly crooked swipe still goes straight
+      if (Math.abs(sw.x) > Math.abs(sw.y)) { while (Math.abs(sw.x) >= STEP) { arrow(sw.x > 0 ? 'right' : 'left'); sw.x -= Math.sign(sw.x) * STEP; } sw.y *= .5; }
+      else { while (Math.abs(sw.y) >= STEP) { arrow(sw.y > 0 ? 'down' : 'up'); sw.y -= Math.sign(sw.y) * STEP; } sw.x *= .5; }
+      return;
+    }
     if (pts.size >= 2) { acc.sy += dy * 4 / pts.size; acc.sx += -dx * 4 / pts.size; }
     else { const speed = Math.hypot(dx, dy) / dt, gain = 1.4 + Math.min(speed * 2.2, 4); acc.x += dx * gain; acc.y += dy * gain; }
     queue();
@@ -372,15 +398,23 @@ function trackpad() {
     if (!pts.has(e.pointerId)) return; pts.delete(e.pointerId);
     if (pts.size) return;
     touch.classList.remove('on');
-    if (performance.now() - start < 260 && travel < 12) { send({ t: 'click', b: maxPts >= 2 ? 'r' : 'l' }); thud(); }
+    const quick = performance.now() - start < 260;
+    if (mode === 'arrows') {
+      if (travel < 14 && quick) { send({ t: 'key', k: 'enter' }); thud(); }
+      else if (quick && travel < STEP * 1.2 && travel > 24) { // a short flick still counts as one press
+        if (Math.abs(sw.x) > Math.abs(sw.y)) arrow(sw.x > 0 ? 'right' : 'left'); else arrow(sw.y > 0 ? 'down' : 'up');
+      }
+      return;
+    }
+    if (quick && travel < 12) { send({ t: 'click', b: maxPts >= 2 ? 'r' : 'l' }); thud(); }
   };
   pad.addEventListener('pointerup', up); pad.addEventListener('pointercancel', up);
   const keys = h('div', { class: 'row4' },
     h('button', { class: 'k', onclick: () => { send({ t: 'browser-back' }); tick(); } }, 'back'),
     h('button', { class: 'k s', onclick: () => { send({ t: 'home' }); thud(); } }, 'home'),
-    h('button', { class: 'k', onclick: () => { send({ t: 'fullscreen' }); tick(); } }, 'full'),
+    playBtn,
     h('button', { class: 'k', onclick: () => openSheet(kbSheet, 'type') }, 'type'));
-  return h('div', { class: 'g padwrap' }, pad, keys);
+  return h('div', { class: 'g padwrap' }, modeRow, pad, keys);
 }
 function appTiles() {
   const grid = h('div', { class: 'apps' });

@@ -142,3 +142,5 @@ input{font:inherit;color:inherit;text-transform:none}
 .native #app{padding-top:calc(max(env(safe-area-inset-top),44px) + 4px);padding-bottom:calc(max(env(safe-area-inset-bottom),24px) + 8px)}
 .native .sheet{bottom:calc(max(env(safe-area-inset-bottom),24px) + 10px)}
 .native .toast{top:calc(max(env(safe-area-inset-top),44px) + 8px)}
+.pad.arrows{background-image:radial-gradient(rgba(255,246,238,.16) 1.2px,transparent 1.6px)}
+.padwrap .seg .k{min-height:40px;font-size:14px}

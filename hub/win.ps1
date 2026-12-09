@@ -83,7 +83,7 @@ while ($true) {
       'key'    { [RoomInput]::Key([uint16]$p[1]) }
       'wake'   { [RoomInput]::Wake() }
       'focus'  {
-        $w = Get-Process msedge, chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        $w = Get-Process msedge, chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Sort-Object StartTime -Descending | Select-Object -First 1
         if ($w) { [RoomInput]::Focus($w.MainWindowHandle) }
       }
       'getvol' { Report-Volume }
