@@ -4,5 +4,5 @@
   "webDir": "web",
   "backgroundColor": "#180f0d",
   "server": { "androidScheme": "http", "cleartext": true },
-  "android": { "allowMixedContent": true, "adjustMarginsForEdgeToEdge": "force" }
+  "android": { "allowMixedContent": true, "adjustMarginsForEdgeToEdge": "disable" }
 }

@@ -23,10 +23,11 @@ const native = !!(window.Capacitor && window.Capacitor.isNativePlatform && windo
 const Haptics = native && window.Capacitor.registerPlugin ? window.Capacitor.registerPlugin('Haptics') : null;
 function tick() { if (Haptics) Haptics.impact({ style: 'LIGHT' }).catch(() => {}); else if (navigator.vibrate) navigator.vibrate(6); }
 function thud() { if (Haptics) Haptics.impact({ style: 'MEDIUM' }).catch(() => {}); else if (navigator.vibrate) navigator.vibrate(14); }
+if (native) document.documentElement.classList.add('native');
 if (native && window.Capacitor.registerPlugin) {
   const SB = window.Capacitor.registerPlugin('StatusBar');
   SB.setStyle({ style: 'DARK' }).catch(() => {});
-  SB.setBackgroundColor({ color: '#180f0d' }).catch(() => {});
+  SB.setOverlaysWebView({ overlay: true }).catch(() => {});
 }
 
 // ------------------------------------------------------------ dot matrix numbers
