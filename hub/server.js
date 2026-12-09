@@ -1,0 +1,396 @@
+// room hub: runs on the PC. Serves the app, talks to Home Assistant and Spotify,
+// drives the monitor browser, and moves the mouse / types for the remote.
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const os = require('os');
+const { spawn } = require('child_process');
+const { WebSocketServer } = require('ws');
+
+const ROOT = __dirname;
+const WEB = path.join(ROOT, '..', 'web');
+const DATA = path.join(ROOT, 'data');
+fs.mkdirSync(DATA, { recursive: true });
+
+function readJSON(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+function writeJSON(file, value) { fs.writeFileSync(file, JSON.stringify(value, null, 2)); }
+
+const CONFIG_FILE = path.join(ROOT, 'config.json');
+if (!fs.existsSync(CONFIG_FILE)) fs.copyFileSync(path.join(ROOT, 'config.example.json'), CONFIG_FILE);
+const config = readJSON(CONFIG_FILE, {});
+const PORT = config.port || 8787;
+const log = (...a) => console.log(new Date().toTimeString().slice(0, 8), ...a);
+
+// ---------------------------------------------------------------- shared state
+const state = {
+  lights: [],            // [{id, name, on, dimmable, brightness}]
+  ha: 'connecting',      // connecting | ok | no token | error
+  player: null,          // {title, artist, art, playing, device, deviceId, volume, canVolume}
+  devices: [],           // spotify connect devices
+  spotify: 'not linked', // not linked | ok | error
+  weather: null,         // {temp, code}
+  place: (config.weather && config.weather.place) || '',
+  pcVolume: null,        // 0..100
+  apps: config.apps || [],
+  recents: readJSON(path.join(DATA, 'recents.json'), []),
+  bedside: Object.assign({ view: 'lyrics', bg: 'album', warmth: 40 }, readJSON(path.join(DATA, 'bedside.json'), {})),
+  tv: 'home',            // home | idle | app
+  tvApp: null,
+};
+
+const clients = new Set();
+let pushTimer = null;
+function push() {
+  if (pushTimer) return;
+  pushTimer = setTimeout(() => {
+    pushTimer = null;
+    const msg = JSON.stringify({ t: 'state', s: state });
+    for (const c of clients) if (c.readyState === 1) c.send(msg);
+  }, 30);
+}
+
+// ---------------------------------------------------------------- Windows input + volume
+let win = null;
+let winBuf = '';
+function startWin() {
+  if (process.platform !== 'win32') { log('not on Windows: mouse, keyboard and pc volume are off'); return; }
+  win = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(ROOT, 'win.ps1')], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  win.stdout.on('data', d => {
+    winBuf += d.toString();
+    let i;
+    while ((i = winBuf.indexOf('\n')) >= 0) {
+      const line = winBuf.slice(0, i).trim(); winBuf = winBuf.slice(i + 1);
+      if (line.startsWith('vol ')) { const v = Math.round(parseFloat(line.slice(4)) * 100); if (v !== state.pcVolume) { state.pcVolume = v; push(); } }
+      else if (line) log('win:', line);
+    }
+  });
+  win.stderr.on('data', d => log('win error:', d.toString().trim()));
+  win.on('exit', code => { log('input helper stopped', code, 'restarting'); win = null; setTimeout(startWin, 2000); });
+}
+setInterval(() => { if (clients.size) winCmd('getvol'); }, 4000);
+function winCmd(line) { if (win && win.stdin.writable) win.stdin.write(line + '\n'); }
+const KEYS = { enter: 13, back: 8, tab: 9, esc: 27, space: 32, left: 37, up: 38, right: 39, down: 40, f11: 122, playpause: 179, home: 36, end: 35, del: 46 };
+
+// ---------------------------------------------------------------- Home Assistant
+const HA = config.homeAssistant || {};
+let haWs = null, haId = 1;
+const haPending = new Map();
+function haSend(msg) {
+  return new Promise((res, rej) => {
+    if (!haWs || haWs.readyState !== 1) return rej(new Error('home assistant offline'));
+    const id = haId++; msg.id = id; haPending.set(id, { res, rej });
+    haWs.send(JSON.stringify(msg));
+    setTimeout(() => { if (haPending.has(id)) { haPending.delete(id); rej(new Error('timeout')); } }, 8000);
+  });
+}
+function lightFromEntity(e, name) {
+  const dimmable = e.entity_id.startsWith('light.') && Array.isArray(e.attributes.supported_color_modes) && e.attributes.supported_color_modes.some(m => m !== 'onoff');
+  return {
+    id: e.entity_id,
+    name: (name || e.attributes.friendly_name || e.entity_id).toLowerCase(),
+    on: e.state === 'on',
+    dimmable,
+    brightness: e.attributes.brightness != null ? Math.round(e.attributes.brightness / 2.55) : null,
+    offline: e.state === 'unavailable',
+  };
+}
+function setLightsFrom(entities) {
+  const wanted = config.lights || [];
+  const byId = new Map(entities.map(e => [e.entity_id, e]));
+  if (wanted.length) {
+    state.lights = wanted.filter(w => byId.has(w.entity)).map(w => lightFromEntity(byId.get(w.entity), w.name));
+  } else {
+    state.lights = entities.filter(e => /^(light|switch)\./.test(e.entity_id)).map(e => lightFromEntity(e));
+  }
+  push();
+}
+function connectHA() {
+  if (!HA.token || HA.token.startsWith('PASTE')) { state.ha = 'no token'; log('home assistant: add your token to hub/config.json'); return; }
+  const url = (HA.url || 'http://homeassistant.local:8123').replace(/^http/, 'ws') + '/api/websocket';
+  try { haWs = new WebSocket(url); } catch (e) { state.ha = 'error'; setTimeout(connectHA, 5000); return; }
+  haWs.onmessage = async ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'auth_required') haWs.send(JSON.stringify({ type: 'auth', access_token: HA.token }));
+    else if (m.type === 'auth_invalid') { state.ha = 'bad token'; log('home assistant: token rejected'); push(); }
+    else if (m.type === 'auth_ok') {
+      state.ha = 'ok'; log('home assistant connected');
+      try {
+        const all = await haSend({ type: 'get_states' });
+        if (!(config.lights || []).length) {
+          log('no lights listed in config.json, showing every light and switch. Found:');
+          all.filter(e => /^(light|switch)\./.test(e.entity_id)).forEach(e => log('  ', e.entity_id, '=', e.attributes.friendly_name));
+        }
+        setLightsFrom(all);
+        await haSend({ type: 'subscribe_events', event_type: 'state_changed' });
+      } catch (e) { log('home assistant:', e.message); }
+    } else if (m.type === 'result' && haPending.has(m.id)) {
+      const p = haPending.get(m.id); haPending.delete(m.id);
+      m.success ? p.res(m.result) : p.rej(new Error(m.error && m.error.message));
+    } else if (m.type === 'event' && m.event.event_type === 'state_changed') {
+      const ns = m.event.data.new_state; if (!ns) return;
+      const i = state.lights.findIndex(l => l.id === ns.entity_id);
+      if (i >= 0) { state.lights[i] = lightFromEntity(ns, state.lights[i].name); push(); }
+    }
+  };
+  haWs.onclose = () => { if (state.ha === 'ok') log('home assistant disconnected'); state.ha = 'connecting'; push(); setTimeout(connectHA, 4000); };
+  haWs.onerror = () => {};
+}
+function haService(domain, service, data) {
+  return haSend({ type: 'call_service', domain, service, service_data: data }).catch(e => log('light:', e.message));
+}
+function setLight(id, on) {
+  const l = state.lights.find(x => x.id === id); if (!l) return;
+  l.on = on; push();
+  haService(id.split('.')[0], on ? 'turn_on' : 'turn_off', { entity_id: id });
+}
+let brightTimer = null, brightValue = null;
+function setBrightness(v) {
+  brightValue = v;
+  state.lights.forEach(l => { if (l.on && l.dimmable) l.brightness = v; }); push();
+  if (brightTimer) return;
+  brightTimer = setTimeout(() => {
+    brightTimer = null;
+    const ids = state.lights.filter(l => l.on && l.dimmable).map(l => l.id);
+    if (ids.length) haService('light', 'turn_on', { entity_id: ids, brightness_pct: Math.max(1, brightValue) });
+  }, 180);
+}
+
+// ---------------------------------------------------------------- Spotify
+const SP = config.spotify || {};
+const SP_FILE = path.join(DATA, 'spotify.json');
+const REDIRECT = `http://127.0.0.1:${PORT}/spotify/callback`;
+let sp = readJSON(SP_FILE, null);
+let spVerifier = null;
+const b64url = b => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+async function spToken() {
+  if (!sp) return null;
+  if (Date.now() < sp.exp - 30000) return sp.access;
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: sp.refresh, client_id: SP.clientId }),
+  });
+  if (!r.ok) { if (r.status === 400) { sp = null; fs.rmSync(SP_FILE, { force: true }); state.spotify = 'not linked'; push(); } throw new Error('spotify refresh ' + r.status); }
+  const j = await r.json();
+  sp = { access: j.access_token, refresh: j.refresh_token || sp.refresh, exp: Date.now() + j.expires_in * 1000 };
+  writeJSON(SP_FILE, sp);
+  return sp.access;
+}
+async function spApi(p, opts = {}) {
+  const t = await spToken(); if (!t) throw new Error('spotify not linked');
+  const r = await fetch('https://api.spotify.com/v1' + p, Object.assign({}, opts, { headers: Object.assign({ Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, opts.headers || {}) }));
+  if (r.status === 204) return null;
+  if (r.status === 429) { const wait = +r.headers.get('retry-after') || 5; spBackoff = Date.now() + wait * 1000; throw new Error('spotify rate limit'); }
+  const text = await r.text();
+  if (!r.ok) throw new Error('spotify ' + r.status + ' ' + text.slice(0, 120));
+  return text ? JSON.parse(text) : null;
+}
+let spBackoff = 0, lastDevices = 0;
+async function pollSpotify() {
+  if (!sp || Date.now() < spBackoff) return;
+  try {
+    const d = await spApi('/me/player?additional_types=episode');
+    state.spotify = 'ok';
+    if (!d || !d.item) {
+      state.player = d && d.device ? Object.assign(state.player || {}, { playing: false, device: d.device.name.toLowerCase(), deviceId: d.device.id }) : null;
+    } else {
+      const it = d.item, imgs = it.album ? it.album.images : (it.images || []);
+      state.player = {
+        id: it.id,
+        title: it.name,
+        artist: it.artists ? it.artists.map(a => a.name).join(', ') : (it.show ? it.show.name : ''),
+        art: imgs && imgs.length ? imgs[0].url : null,
+        playing: d.is_playing,
+        device: d.device ? d.device.name.toLowerCase() : '',
+        deviceId: d.device ? d.device.id : null,
+        volume: d.device ? d.device.volume_percent : null,
+        canVolume: d.device ? d.device.supports_volume !== false : false,
+        progress: d.progress_ms, duration: it.duration_ms, at: Date.now(),
+      };
+    }
+    if (Date.now() - lastDevices > 15000) { lastDevices = Date.now(); await pollDevices(); }
+    push();
+  } catch (e) { if (!/rate limit/.test(e.message)) log(e.message); }
+}
+async function pollDevices() {
+  const j = await spApi('/me/player/devices');
+  state.devices = (j.devices || []).map(d => ({ id: d.id, name: d.name.toLowerCase(), type: d.type.toLowerCase(), active: d.is_active }));
+}
+function spSoon() { setTimeout(pollSpotify, 250); setTimeout(pollSpotify, 900); }
+async function spCommand(fn) { try { await fn(); } catch (e) { log(e.message); } spSoon(); }
+let volTimer = null, volValue = null;
+function spVolume(v) {
+  volValue = v; if (state.player) state.player.volume = v; push();
+  if (volTimer) return;
+  volTimer = setTimeout(() => { volTimer = null; spCommand(() => spApi('/me/player/volume?volume_percent=' + volValue, { method: 'PUT' })); }, 200);
+}
+(function loop() { pollSpotify().finally(() => setTimeout(loop, clients.size ? 1500 : 6000)); })();
+
+// ---------------------------------------------------------------- weather
+async function pollWeather() {
+  const w = config.weather || {}; if (w.lat == null) return;
+  try {
+    const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${w.lat}&longitude=${w.lon}&current=temperature_2m,weather_code,is_day&timezone=auto`);
+    const j = await r.json();
+    state.weather = { temp: Math.round(j.current.temperature_2m), code: j.current.weather_code, day: !!j.current.is_day }; push();
+  } catch (e) { log('weather:', e.message); }
+}
+pollWeather(); setInterval(pollWeather, 10 * 60 * 1000);
+
+// ---------------------------------------------------------------- the monitor browser
+const CDP_PORT = 9333;
+function findBrowser() {
+  if (config.browser && config.browser !== 'auto') return config.browser;
+  const c = [
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+  ];
+  return c.find(p => fs.existsSync(p));
+}
+async function cdpTargets() {
+  const r = await fetch(`http://127.0.0.1:${CDP_PORT}/json`, { signal: AbortSignal.timeout(800) });
+  return (await r.json()).filter(t => t.type === 'page');
+}
+function cdpRun(wsUrl, calls) {
+  return new Promise((res, rej) => {
+    const ws = new WebSocket(wsUrl); let id = 0, done = 0; const out = [];
+    const timer = setTimeout(() => { try { ws.close(); } catch {} rej(new Error('browser timeout')); }, 4000);
+    ws.onopen = () => calls.forEach(([method, params]) => ws.send(JSON.stringify({ id: ++id, method, params: params || {} })));
+    ws.onmessage = ev => { const m = JSON.parse(ev.data); if (m.id) { out[m.id - 1] = m.result; if (++done === calls.length) { clearTimeout(timer); ws.close(); res(out); } } };
+    ws.onerror = () => { clearTimeout(timer); rej(new Error('browser connection')); };
+  });
+}
+async function launchBrowser(url) {
+  const exe = findBrowser(); if (!exe) { log('no Edge or Chrome found'); return; }
+  spawn(exe, [
+    `--app=${url}`, '--start-fullscreen', `--remote-debugging-port=${CDP_PORT}`,
+    `--user-data-dir=${path.join(DATA, 'browser')}`, '--no-first-run', '--no-default-browser-check',
+    '--autoplay-policy=no-user-gesture-required', '--disable-features=Translate',
+  ], { detached: true, stdio: 'ignore' }).unref();
+  for (let i = 0; i < 40; i++) { await new Promise(r => setTimeout(r, 250)); try { if ((await cdpTargets()).length) return; } catch {} }
+}
+async function showOnMonitor(url) {
+  winCmd('wake');
+  let targets = [];
+  try { targets = await cdpTargets(); } catch {}
+  if (!targets.length) { await launchBrowser(url); targets = await cdpTargets().catch(() => []); if (targets.length) await cdpRun(targets[0].webSocketDebuggerUrl, [['Page.bringToFront']]).catch(() => {}); return; }
+  const t = targets[0];
+  // close extra tabs a site may have opened
+  for (const x of targets.slice(1)) fetch(`http://127.0.0.1:${CDP_PORT}/json/close/${x.id}`).catch(() => {});
+  await cdpRun(t.webSocketDebuggerUrl, [['Page.navigate', { url }], ['Page.bringToFront']]).catch(e => log(e.message));
+  winCmd('focus');
+}
+async function browserEval(expr) {
+  try { const t = (await cdpTargets())[0]; if (t) await cdpRun(t.webSocketDebuggerUrl, [['Runtime.evaluate', { expression: expr }]]); } catch {}
+}
+const TV_URL = `http://127.0.0.1:${PORT}/tv`;
+function openApp(name) {
+  const app = state.apps.find(a => a.name === name) || (/^https?:\/\//.test(name) ? { name: new URL(name).hostname.replace(/^www\./, ''), url: name } : null);
+  if (!app) return;
+  state.tv = 'app'; state.tvApp = app.name; touchTv();
+  state.recents = [{ name: app.name, url: app.url, at: Date.now() }, ...state.recents.filter(r => r.url !== app.url)].slice(0, 8);
+  writeJSON(path.join(DATA, 'recents.json'), state.recents);
+  push();
+  showOnMonitor(app.url);
+}
+function goHome() { state.tv = 'home'; state.tvApp = null; touchTv(); push(); showOnMonitor(TV_URL); }
+let tvIdleTimer = null;
+function touchTv() {
+  clearTimeout(tvIdleTimer);
+  if (state.tv === 'idle') { state.tv = 'home'; push(); }
+  tvIdleTimer = setTimeout(() => { if (state.tv === 'home') { state.tv = 'idle'; push(); } }, 3 * 60 * 1000);
+}
+
+// ---------------------------------------------------------------- commands from the app
+function handle(m, ws) {
+  switch (m.t) {
+    case 'light': return setLight(m.id, !!m.on);
+    case 'bright': return setBrightness(Math.max(0, Math.min(100, m.v | 0)));
+    case 'play': return spCommand(() => spApi('/me/player/play', { method: 'PUT' }));
+    case 'pause': return spCommand(() => spApi('/me/player/pause', { method: 'PUT' }));
+    case 'next': return spCommand(() => spApi('/me/player/next', { method: 'POST' }));
+    case 'prev': return spCommand(() => spApi('/me/player/previous', { method: 'POST' }));
+    case 'vol': return spVolume(Math.max(0, Math.min(100, m.v | 0)));
+    case 'device': return spCommand(() => spApi('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [m.id], play: true }) }).then(() => { lastDevices = 0; }));
+    case 'devices': return spCommand(pollDevices);
+    case 'pcvol': state.pcVolume = m.v; push(); return winCmd('vol ' + (Math.max(0, Math.min(100, m.v)) / 100).toFixed(2));
+    case 'launch': return openApp(m.app);
+    case 'home': return goHome();
+    case 'browser-back': return browserEval('history.length>1?history.back():0');
+    case 'fullscreen': winCmd('key 70'); return; // the f key: full screen on netflix and youtube
+    case 'move': touchTv(); return winCmd(`move ${Math.round(m.dx)} ${Math.round(m.dy)}`);
+    case 'click': touchTv(); return winCmd('click ' + (m.b === 'r' ? 'r' : 'l'));
+    case 'scroll': return winCmd(`scroll ${Math.round(m.dy)} ${Math.round(m.dx || 0)}`);
+    case 'text': touchTv(); return winCmd('text ' + Buffer.from(String(m.s), 'utf8').toString('base64'));
+    case 'key': touchTv(); if (KEYS[m.k]) winCmd('key ' + KEYS[m.k]); return;
+    case 'wake': return winCmd('wake');
+    case 'bedside': Object.assign(state.bedside, m.v); writeJSON(path.join(DATA, 'bedside.json'), state.bedside); return push();
+    case 'tv-touch': return touchTv();
+  }
+}
+
+// ---------------------------------------------------------------- web server
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.ico': 'image/x-icon' };
+const ROUTES = { '/': 'index.html', '/tv': 'tv.html', '/lyrics': 'lyrics.html' };
+function send(res, code, body, type) { res.writeHead(code, { 'Content-Type': type || 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-cache' }); res.end(body); }
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://x');
+  if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' }); return res.end(); }
+  if (u.pathname === '/api/state') return send(res, 200, JSON.stringify(state), TYPES['.json']);
+  if (u.pathname === '/api/art') {
+    const src = u.searchParams.get('u') || '';
+    if (!/^https:\/\/i\.scdn\.co\//.test(src)) return send(res, 400, 'bad');
+    try { const r = await fetch(src); res.writeHead(200, { 'Content-Type': r.headers.get('content-type') || 'image/jpeg', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'max-age=86400' }); return res.end(Buffer.from(await r.arrayBuffer())); }
+    catch { return send(res, 502, 'art'); }
+  }
+  if (u.pathname === '/api/sp/token') { // for the bedside lyrics page
+    try { return send(res, 200, JSON.stringify({ token: await spToken() }), TYPES['.json']); } catch (e) { return send(res, 503, JSON.stringify({ error: e.message }), TYPES['.json']); }
+  }
+  if (u.pathname === '/spotify/login') {
+    if (!SP.clientId) return send(res, 500, 'add spotify.clientId to hub/config.json');
+    spVerifier = b64url(crypto.randomBytes(48));
+    const challenge = b64url(crypto.createHash('sha256').update(spVerifier).digest());
+    res.writeHead(302, { Location: 'https://accounts.spotify.com/authorize?' + new URLSearchParams({ client_id: SP.clientId, response_type: 'code', redirect_uri: REDIRECT, code_challenge_method: 'S256', code_challenge: challenge, scope: 'user-read-playback-state user-modify-playback-state user-read-currently-playing' }) });
+    return res.end();
+  }
+  if (u.pathname === '/spotify/callback') {
+    const code = u.searchParams.get('code');
+    if (!code || !spVerifier) return send(res, 400, 'start again at /spotify/login');
+    const r = await fetch('https://accounts.spotify.com/api/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, client_id: SP.clientId, code_verifier: spVerifier }) });
+    const j = await r.json();
+    if (!r.ok) return send(res, 400, 'spotify said: ' + JSON.stringify(j));
+    sp = { access: j.access_token, refresh: j.refresh_token, exp: Date.now() + j.expires_in * 1000 };
+    writeJSON(SP_FILE, sp); state.spotify = 'ok'; pollSpotify();
+    return send(res, 200, '<body style="font:20px sans-serif;background:#180f0d;color:#f6e8d4;display:grid;place-items:center;height:90vh">spotify is linked. you can close this.</body>', TYPES['.html']);
+  }
+  // static files from /web
+  let p = ROUTES[u.pathname] || decodeURIComponent(u.pathname.slice(1));
+  const file = path.join(WEB, path.normalize(p));
+  if (!file.startsWith(WEB)) return send(res, 403, 'no');
+  fs.readFile(file, (err, buf) => err ? send(res, 404, 'not found') : send(res, 200, buf, TYPES[path.extname(file)] || 'application/octet-stream'));
+});
+const wss = new WebSocketServer({ server, path: '/ws' });
+wss.on('connection', ws => {
+  clients.add(ws);
+  ws.send(JSON.stringify({ t: 'state', s: state }));
+  ws.on('message', d => { try { handle(JSON.parse(d), ws); } catch (e) { log('bad message', e.message); } });
+  ws.on('close', () => clients.delete(ws));
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+  const ips = Object.values(os.networkInterfaces()).flat().filter(i => i && i.family === 'IPv4' && !i.internal).map(i => i.address);
+  log(`room hub running`);
+  ips.forEach(ip => log(`  app:     http://${ip}:${PORT}`));
+  log(`  monitor: ${TV_URL}`);
+  ips.forEach(ip => log(`  lyrics:  http://${ip}:${PORT}/lyrics  (for the bedside iPad)`));
+  if (!sp) log(`spotify: on this PC open http://127.0.0.1:${PORT}/spotify/login`);
+  startWin();
+  connectHA();
+  touchTv();
+  if (config.openMonitorOnStart !== false) setTimeout(() => showOnMonitor(TV_URL).catch(() => {}), 1500);
+});
