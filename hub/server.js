@@ -25,7 +25,7 @@ const config = readJSON(CONFIG_FILE, {});
 const PORT = config.port || 8787;
 const LOG_FILE = path.join(DATA, 'hub.log');
 const log = (...a) => {
-  const line = new Date().toISOString().slice(0, 19).replace('T', ' ') + ' ' + a.join(' ');
+  const d = new Date(), line = d.toLocaleDateString('en-AU') + ' ' + d.toTimeString().slice(0, 8) + ' ' + a.join(' ');
   try { console.log(line); } catch {}
   try { fs.appendFileSync(LOG_FILE, line + '\n'); } catch {}
 };
