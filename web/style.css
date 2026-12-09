@@ -99,9 +99,9 @@ input{font:inherit;color:inherit;text-transform:none}
 .seg{display:grid;gap:8px}
 
 /* sheets */
-.scrim{position:fixed;inset:0;background:rgba(14,9,6,.5);opacity:0;pointer-events:none;transition:opacity .35s var(--soft);z-index:20}
+.scrim{position:fixed;inset:0;background:rgba(14,9,6,.5);opacity:0;pointer-events:none;transition:opacity .35s var(--soft);z-index:30}
 .scrim.on{opacity:1;pointer-events:auto}
-.sheet{position:fixed;left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom) + 10px);padding:16px;display:flex;flex-direction:column;gap:12px;z-index:21;transform:translateY(calc(100% + 40px));transition:transform .5s var(--snap);background-color:rgba(52,34,22,.72)}
+.sheet{position:fixed;left:10px;right:10px;bottom:calc(env(safe-area-inset-bottom) + 10px);padding:16px;display:flex;flex-direction:column;gap:12px;z-index:21;transform:translateY(calc(100% + 40px));transition:transform .5s var(--snap);background-color:rgba(52,34,22,.72);z-index:31}
 .sheet.on{transform:none}
 .sheet .sh{font-size:20px;font-weight:600;padding:2px 4px}
 .field{width:100%;border:0;outline:0;border-radius:18px;background:rgba(255,255,255,.1);box-shadow:inset 0 0 0 1px rgba(255,255,255,.14);padding:14px 16px;font-size:18px;color:var(--cream)}
@@ -134,6 +134,6 @@ input{font:inherit;color:inherit;text-transform:none}
 /* setup */
 .setup{margin:auto 0;padding:22px;display:flex;flex-direction:column;gap:14px}
 .setup p{margin:0;font-size:15px;line-height:1.4}
-.toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 12px);transform:translate(-50%,-80px);padding:10px 18px;border-radius:18px;font-size:14px;font-weight:600;z-index:30;transition:transform .45s var(--snap)}
+.toast{position:fixed;left:50%;top:calc(env(safe-area-inset-top) + 12px);transform:translate(-50%,-80px);padding:10px 18px;border-radius:18px;font-size:14px;font-weight:600;z-index:40;transition:transform .45s var(--snap)}
 .toast.on{transform:translate(-50%,0)}
 .drawer .apps .k{min-height:64px}
