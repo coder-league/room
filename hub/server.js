@@ -50,6 +50,7 @@ const state = {
   tv: 'home',            // home | idle | app
   remoteMode: 'mouse',   // mouse | arrows
   tvApp: null,
+  tvSize: 2.5,
 };
 
 const clients = new Set();
@@ -275,18 +276,23 @@ pollWeather(); setInterval(pollWeather, 10 * 60 * 1000);
 // youtube only serves its tv version to tvs and consoles, so the youtube window says it is one.
 // if youtube rejects one identity, the hub tries the next and remembers the one that worked.
 const TV_UAS = [
+  'Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) 94.0.4606.31/7.0 TV Safari/537.36',
   'Mozilla/5.0 (PS4; Leanback Shell) Gecko/20100101 Firefox/65.0 LeanbackShell/01.00.01.75 Sony PS4/ (PS4, , no, CH)',
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.0 Safari/537.36 Cobalt/21.lts.2.289852-gold (unlike Gecko) v8/8.8.278.8-jit gles Starboard/12, Samsung_TV_2021/1.0 (Samsung, QN90A, Wired)',
   'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64; Xbox; Xbox Series X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.82 Safari/537.36 Edge/20.02',
   'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36 WebAppManager',
 ];
-const UA_FILE = path.join(DATA, 'youtube-ua.json');
+const UA_FILE = path.join(DATA, 'youtube-ua2.json');
 let uaIndex = readJSON(UA_FILE, { i: 0 }).i % TV_UAS.length;
+const SIZE_FILE = path.join(DATA, 'sizes.json');
+const sizes = readJSON(SIZE_FILE, {});
+state.tvSize = Math.max(1.5, Math.min(3.5, sizes.netflix || 2.5));
+const sizeOf = name => Math.max(1.5, Math.min(3.5, sizes[name] || (name === 'netflix' ? 2.5 : 1)));
 const PROFILES = {
   main: { port: 9333, dir: 'browser', args: () => [] },
   youtube: { port: 9334, dir: 'browser-youtube', args: () => [`--user-agent=${config.youtubeUserAgent || TV_UAS[uaIndex]}`, '--disable-features=UserAgentClientHint'] },
-  netflix: { port: 9335, dir: 'browser-netflix', args: () => [`--force-device-scale-factor=${config.netflixScale || 2}`] },
+  netflix: { port: 9335, dir: 'browser-netflix', args: () => [`--force-device-scale-factor=${sizeOf('netflix')}`] },
 };
 const BIG = { youtube: 'https://www.youtube.com/tv', netflix: 'https://www.netflix.com/browse' };
 function profileFor(app) {
@@ -368,6 +374,20 @@ async function checkYoutubeTv(tries) {
   winCmd('focus youtube');
   checkYoutubeTv(tries + 1);
 }
+const CURSOR = encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><path d="M5 3 L5 31 L12 25 L17 36 L22 34 L17 23 L27 23 Z" fill="#f1e6d3" stroke="#2a1b10" stroke-width="2.4" stroke-linejoin="round"/></svg>');
+const BIG_STYLE = `(()=>{if(document.getElementById('room-big'))return;const s=document.createElement('style');s.id='room-big';s.textContent='html{scrollbar-width:none}::-webkit-scrollbar{display:none}*{cursor:url("data:image/svg+xml,${CURSOR}") 5 3,auto!important}';(document.head||document.documentElement).appendChild(s)})()`;
+setInterval(() => { if (activeProfile === 'netflix') browserEval(BIG_STYLE); }, 4000);
+async function setSize(delta) {
+  if (activeProfile !== 'netflix') return;
+  const next = Math.max(1.5, Math.min(3.5, Math.round((sizeOf('netflix') + delta) * 2) / 2));
+  if (next === sizeOf('netflix')) return;
+  sizes.netflix = next; writeJSON(SIZE_FILE, sizes); state.tvSize = next; push();
+  log('netflix text size', next);
+  await closeProfile('netflix');
+  await new Promise(r => setTimeout(r, 1200));
+  await launchBrowser('netflix', BIG.netflix);
+  winCmd('focus netflix');
+}
 async function browserEval(expr) {
   try { const t = (await cdpTargets(PROFILES[activeProfile].port))[0]; if (t) await cdpRun(t.webSocketDebuggerUrl, [['Runtime.evaluate', { expression: expr }]]); } catch {}
 }
@@ -406,6 +426,7 @@ function handle(m, ws) {
     case 'launch': return openApp(m.app);
     case 'home': return goHome();
     case 'browser-back': if (activeProfile === 'youtube') { winCmd('key 27'); return; } return browserEval('history.length>1?history.back():0');
+    case 'size': touchTv(); return setSize(m.d > 0 ? 0.5 : -0.5);
     case 'fullscreen': winCmd('key 70'); return; // the f key: full screen on netflix and youtube
     case 'move': touchTv(); return winCmd(`move ${Math.round(m.dx)} ${Math.round(m.dy)}`);
     case 'click': touchTv(); return winCmd('click ' + (m.b === 'r' ? 'r' : 'l'));

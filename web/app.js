@@ -414,7 +414,13 @@ function trackpad() {
     h('button', { class: 'k s', onclick: () => { send({ t: 'home' }); thud(); } }, 'home'),
     playBtn,
     h('button', { class: 'k', onclick: () => openSheet(kbSheet, 'type') }, 'type'));
-  return h('div', { class: 'g padwrap' }, modeRow, pad, keys);
+  const sizeLbl = h('button', { class: 'k', style: 'pointer-events:none' }, 'text size');
+  const sizeRow = h('div', { class: 'row4', style: 'grid-template-columns:1fr 2fr 1fr;display:none' },
+    h('button', { class: 'k', onclick: () => { send({ t: 'size', d: -1 }); thud(); toast('smaller, reloading'); } }, '-'),
+    sizeLbl,
+    h('button', { class: 'k', onclick: () => { send({ t: 'size', d: 1 }); thud(); toast('bigger, reloading'); } }, '+'));
+  onState(st => { sizeRow.style.display = st.tvApp === 'netflix' ? '' : 'none'; sizeLbl.textContent = 'text size ' + (st.tvSize || 2.5) + 'x'; });
+  return h('div', { class: 'g padwrap' }, modeRow, pad, keys, sizeRow);
 }
 function appTiles() {
   const grid = h('div', { class: 'apps' });

@@ -8,7 +8,6 @@
   "spotify": { "clientId": "59939902df544357931b222fe680df4c" },
   "weather": { "lat": -37.83, "lon": 144.67, "place": "tarneit" },
   "browser": "auto",
-  "netflixScale": 2,
   "openMonitorOnStart": true,
   "apps": [
     { "name": "netflix", "url": "https://www.netflix.com/browse" },
