@@ -278,12 +278,13 @@ pollWeather(); setInterval(pollWeather, 10 * 60 * 1000);
 const TV_UAS = [
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.0 Safari/537.36 Cobalt/21.lts.2.289852-gold (unlike Gecko) v8/8.8.278.8-jit gles Starboard/12, Samsung_TV_2021/1.0 (Samsung, QN90A, Wired)',
   'Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) 94.0.4606.31/7.0 TV Safari/537.36',
+  'Mozilla/5.0 (Nintendo Switch; WifiWebAuthApplet) AppleWebKit/609.4 (KHTML, like Gecko) NF/6.0.2.21.3 NintendoBrowser/5.1.0.22474',
   'Mozilla/5.0 (PS4; Leanback Shell) Gecko/20100101 Firefox/65.0 LeanbackShell/01.00.01.75 Sony PS4/ (PS4, , no, CH)',
   'Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) 76.0.3809.146/6.0 TV Safari/537.36',
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64; Xbox; Xbox Series X) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/48.0.2564.82 Safari/537.36 Edge/20.02',
   'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36 WebAppManager',
 ];
-const UA_FILE = path.join(DATA, 'youtube-ua3.json');
+const UA_FILE = path.join(DATA, 'youtube-ua4.json');
 let uaIndex = readJSON(UA_FILE, { i: 0 }).i % TV_UAS.length;
 const SIZE_FILE = path.join(DATA, 'sizes.json');
 const sizes = readJSON(SIZE_FILE, {});
@@ -291,7 +292,7 @@ state.tvSize = Math.max(1.5, Math.min(3.5, sizes.netflix || 2.5));
 const sizeOf = name => Math.max(1.5, Math.min(3.5, sizes[name] || (name === 'netflix' ? 2.5 : 1)));
 const PROFILES = {
   main: { port: 9333, dir: 'browser', args: () => [] },
-  youtube: { port: 9334, dir: 'browser-youtube', args: () => [`--user-agent=${config.youtubeUserAgent || TV_UAS[uaIndex]}`, '--disable-features=UserAgentClientHint'] },
+  youtube: { port: 9334, dir: 'browser-youtube', args: () => [] },
   netflix: { port: 9335, dir: 'browser-netflix', args: () => [`--force-device-scale-factor=${sizeOf('netflix')}`] },
 };
 const BIG = { youtube: 'https://www.youtube.com/tv', netflix: 'https://www.netflix.com/browse' };
@@ -338,6 +339,36 @@ async function closeProfile(profile) {
     await cdpRun(v.webSocketDebuggerUrl, [['Browser.close']]).catch(() => {});
   } catch {}
 }
+const tvUa = () => config.youtubeUserAgent || TV_UAS[uaIndex];
+// like the "youtube tv" browser extensions: only the request for youtube.com/tv says it is a tv.
+// the page itself still sees the real browser, so its scripts do not choke on a fake tizen or console.
+let ytWs = null;
+async function ytAttach() {
+  let targets; try { targets = await cdpTargets(PROFILES.youtube.port); } catch { return false; }
+  if (!targets.length) return false;
+  if (ytWs) { try { ytWs.close(); } catch {} ytWs = null; }
+  return new Promise(res => {
+    const ws = new WebSocket(targets[0].webSocketDebuggerUrl); let id = 0;
+    const call = (method, params) => { try { ws.send(JSON.stringify({ id: ++id, method, params: params || {} })); } catch {} };
+    const timer = setTimeout(() => res(false), 3000);
+    ws.onopen = () => { ytWs = ws; call('Fetch.enable', { patterns: [{ urlPattern: '*://*.youtube.com/tv*', resourceType: 'Document' }] }); clearTimeout(timer); res(true); };
+    ws.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.method !== 'Fetch.requestPaused') return;
+      const headers = Object.entries(m.params.request.headers || {}).filter(([k]) => !/^(user-agent|sec-ch-ua.*)$/i.test(k)).map(([name, value]) => ({ name, value }));
+      headers.push({ name: 'User-Agent', value: tvUa() });
+      call('Fetch.continueRequest', { requestId: m.params.requestId, headers });
+    };
+    ws.onclose = () => { if (ytWs === ws) ytWs = null; };
+    ws.onerror = () => { clearTimeout(timer); res(false); };
+  });
+}
+async function ytGo() {
+  const t = (await cdpTargets(PROFILES.youtube.port).catch(() => []))[0];
+  if (!t) return;
+  if (!ytWs) await ytAttach();
+  await cdpRun(t.webSocketDebuggerUrl, [['Page.navigate', { url: BIG.youtube }], ['Page.bringToFront']]).catch(e => log(e.message));
+}
 let activeProfile = 'main';
 async function showOnMonitor(url, profile = 'main') {
   winCmd('wake');
@@ -347,6 +378,14 @@ async function showOnMonitor(url, profile = 'main') {
   const port = PROFILES[profile].port;
   let targets = [];
   try { targets = await cdpTargets(port); } catch {}
+  if (profile === 'youtube') {
+    // open blank first so the tv identity is in place before the first request
+    if (!targets.length) { ytWs = null; await launchBrowser('youtube', 'about:blank'); }
+    await ytAttach(); await ytGo();
+    winCmd('focus youtube');
+    if (!config.youtubeUserAgent) checkYoutubeTv(0);
+    return;
+  }
   if (!targets.length) {
     await launchBrowser(profile, url);
     targets = await cdpTargets(port).catch(() => []);
@@ -356,24 +395,35 @@ async function showOnMonitor(url, profile = 'main') {
     await cdpRun(targets[0].webSocketDebuggerUrl, [['Page.navigate', { url }], ['Page.bringToFront']]).catch(e => log(e.message));
   }
   winCmd('focus ' + profile);
-  if (profile === 'youtube' && !config.youtubeUserAgent) checkYoutubeTv(0);
 }
-// if youtube sent us to the normal site, try the next tv identity
+// is youtube really showing its tv version? check the address and look for the desktop site's markers
+async function ytLooksRight() {
+  try {
+    const t = (await cdpTargets(PROFILES.youtube.port))[0]; if (!t) return null;
+    const r = await cdpRun(t.webSocketDebuggerUrl, [['Runtime.evaluate', { expression: "location.href + '|' + !!document.querySelector('ytd-app')", returnByValue: true }]]);
+    const [href, desktop] = String(r[0].result.value).split('|');
+    return { href, ok: /youtube\.com\/tv/.test(href) && desktop !== 'true' };
+  } catch { return null; }
+}
 async function checkYoutubeTv(tries) {
-  await new Promise(r => setTimeout(r, 4500));
-  if (activeProfile !== 'youtube') return;
-  let url = '';
-  try { const t = (await cdpTargets(PROFILES.youtube.port))[0]; url = t ? t.url : ''; } catch { return; }
-  if (/youtube\.com\/tv/.test(url)) { writeJSON(UA_FILE, { i: uaIndex }); return; }
-  if (tries >= TV_UAS.length - 1) { log('youtube would not show its tv version with any identity'); return; }
-  uaIndex = (uaIndex + 1) % TV_UAS.length;
-  log('youtube showed the normal site, trying tv identity', uaIndex + 1);
-  await closeProfile('youtube');
-  await new Promise(r => setTimeout(r, 1200));
-  await launchBrowser('youtube', BIG.youtube);
-  winCmd('focus youtube');
-  checkYoutubeTv(tries + 1);
+  const mine = ++ytCheck;
+  for (const wait of [5000, 6000, 8000]) {
+    await new Promise(r => setTimeout(r, wait));
+    if (mine !== ytCheck || activeProfile !== 'youtube') return;
+    const v = await ytLooksRight();
+    if (!v) return;
+    if (!v.ok) {
+      log('youtube is showing', v.href.slice(0, 60), 'with identity', uaIndex + 1);
+      if (tries >= TV_UAS.length - 1) { log('youtube would not show its tv version with any identity'); return; }
+      uaIndex = (uaIndex + 1) % TV_UAS.length;
+      await ytGo();
+      return checkYoutubeTv(tries + 1);
+    }
+  }
+  writeJSON(UA_FILE, { i: uaIndex });
+  log('youtube tv version is showing, identity', uaIndex + 1);
 }
+let ytCheck = 0;
 const CURSOR = encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><path d="M5 3 L5 31 L12 25 L17 36 L22 34 L17 23 L27 23 Z" fill="#f1e6d3" stroke="#2a1b10" stroke-width="2.4" stroke-linejoin="round"/></svg>');
 const BIG_STYLE = `(()=>{if(document.getElementById('room-big'))return;const s=document.createElement('style');s.id='room-big';s.textContent='html{scrollbar-width:none}::-webkit-scrollbar{display:none}*{cursor:url("data:image/svg+xml,${CURSOR}") 5 3,auto!important}';(document.head||document.documentElement).appendChild(s)})()`;
 setInterval(() => { if (activeProfile === 'netflix') browserEval(BIG_STYLE); }, 4000);
