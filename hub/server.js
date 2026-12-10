@@ -196,17 +196,22 @@ async function spApi(p, opts = {}) {
   const t = await spToken(); if (!t) throw new Error('spotify not linked');
   const r = await fetch('https://api.spotify.com/v1' + p, Object.assign({}, opts, { headers: Object.assign({ Authorization: 'Bearer ' + t, 'Content-Type': 'application/json' }, opts.headers || {}) }));
   if (r.status === 204) return null;
-  if (r.status === 429) { const wait = +r.headers.get('retry-after') || 5; spBackoff = Date.now() + wait * 1000; if (state.spotify !== 'busy') { state.spotify = 'busy'; push(); log(`spotify says slow down, waiting ${wait}s`); } throw new Error('spotify rate limit'); }
+  if (r.status === 429) { const wait = +r.headers.get('retry-after') || 30; spBackoff = Date.now() + wait * 1000; state.spotifyUntil = spBackoff; writeJSON(WAIT_FILE, { until: spBackoff }); if (state.spotify !== 'busy') { state.spotify = 'busy'; push(); log(`spotify says slow down, waiting ${wait}s`); } throw new Error('spotify rate limit'); }
   const text = await r.text();
   if (!r.ok) throw new Error('spotify ' + r.status + ' ' + text.slice(0, 120));
   return text ? JSON.parse(text) : null;
 }
-let spBackoff = 0, lastDevices = 0;
+// spotify's quota for personal apps is small and secret, so ask as little as possible:
+// once when a song should end, after a button press, and at most every 20 seconds otherwise.
+const WAIT_FILE = path.join(DATA, 'spotify-wait.json');
+let spBackoff = readJSON(WAIT_FILE, { until: 0 }).until || 0, lastDevices = 0;
+if (Date.now() < spBackoff) { state.spotify = 'busy'; log('spotify asked us to wait until ' + new Date(spBackoff).toTimeString().slice(0, 5)); }
+state.spotifyUntil = spBackoff;
 async function pollSpotify() {
   if (!sp || Date.now() < spBackoff) return;
   try {
     const d = await spApi('/me/player?additional_types=episode');
-    state.spotify = 'ok'; spRaw = d; spRawAt = Date.now();
+    state.spotify = 'ok'; state.spotifyUntil = 0; spRaw = d; spRawAt = Date.now();
     if (!d || !d.item) {
       state.player = d && d.device ? Object.assign(state.player || {}, { playing: false, device: d.device.name.toLowerCase(), deviceId: d.device.id }) : null;
     } else {
@@ -224,7 +229,6 @@ async function pollSpotify() {
         progress: d.progress_ms, duration: it.duration_ms, at: Date.now(),
       };
     }
-    if (Date.now() - lastDevices > 15000) { lastDevices = Date.now(); await pollDevices(); }
     push();
   } catch (e) { if (!/rate limit/.test(e.message)) log(e.message); }
 }
@@ -232,7 +236,8 @@ async function pollDevices() {
   const j = await spApi('/me/player/devices');
   state.devices = (j.devices || []).map(d => ({ id: d.id, name: d.name.toLowerCase(), type: d.type.toLowerCase(), active: d.is_active }));
 }
-function spSoon() { setTimeout(pollSpotify, 250); setTimeout(pollSpotify, 900); }
+let soonTimer = null;
+function spSoon() { clearTimeout(soonTimer); soonTimer = setTimeout(pollSpotify, 700); }
 async function spCommand(fn) { try { await fn(); } catch (e) { log(e.message); } spSoon(); }
 let volTimer = null, volValue = null;
 function spVolume(v) {
@@ -240,7 +245,16 @@ function spVolume(v) {
   if (volTimer) return;
   volTimer = setTimeout(() => { volTimer = null; spCommand(() => spApi('/me/player/volume?volume_percent=' + volValue, { method: 'PUT' })); }, 200);
 }
-(function loop() { pollSpotify().finally(() => setTimeout(loop, clients.size ? 2000 : 8000)); })();
+function nextPollIn() {
+  const p = state.player;
+  if (!clients.size) return 60000;
+  if (p && p.playing && p.duration) {
+    const left = p.duration - (p.progress + (Date.now() - p.at));
+    return Math.max(1500, Math.min(20000, left + 800)); // check right after the song ends
+  }
+  return 20000;
+}
+(function loop() { pollSpotify().finally(() => setTimeout(loop, nextPollIn())); })();
 
 // ---------------------------------------------------------------- weather
 async function pollWeather() {
@@ -387,7 +401,7 @@ function handle(m, ws) {
     case 'prev': return spCommand(() => spApi('/me/player/previous', { method: 'POST' }));
     case 'vol': return spVolume(Math.max(0, Math.min(100, m.v | 0)));
     case 'device': return spCommand(() => spApi('/me/player', { method: 'PUT', body: JSON.stringify({ device_ids: [m.id], play: true }) }).then(() => { lastDevices = 0; }));
-    case 'devices': return spCommand(pollDevices);
+    case 'devices': if (Date.now() - lastDevices < 10000) return; lastDevices = Date.now(); return spCommand(pollDevices);
     case 'pcvol': state.pcVolume = m.v; push(); return winCmd('vol ' + (Math.max(0, Math.min(100, m.v)) / 100).toFixed(2));
     case 'launch': return openApp(m.app);
     case 'home': return goHome();
