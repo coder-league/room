@@ -423,7 +423,16 @@ async function checkYoutubeTv(tries) {
   writeJSON(UA_FILE, { i: uaIndex });
   log('youtube tv version is showing, identity', uaIndex + 1);
 }
-let ytCheck = 0;
+let ytCheck = 0, ytBounced = 0;
+// signing in sends the browser to the normal youtube home page. whenever youtube is open and
+// lands anywhere on youtube.com outside /tv, take it back to the tv version (signed in this time)
+setInterval(async () => {
+  if (activeProfile !== 'youtube' || Date.now() - ytBounced < 8000) return;
+  try {
+    const t = (await cdpTargets(PROFILES.youtube.port))[0];
+    if (t && /^https?:\/\/([a-z]+\.)?youtube\.com\//.test(t.url) && !/youtube\.com\/tv/.test(t.url)) { ytBounced = Date.now(); log('youtube left the tv version, going back'); await ytGo(); }
+  } catch {}
+}, 3000);
 const CURSOR = encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40"><path d="M5 3 L5 31 L12 25 L17 36 L22 34 L17 23 L27 23 Z" fill="#f1e6d3" stroke="#2a1b10" stroke-width="2.4" stroke-linejoin="round"/></svg>');
 const BIG_STYLE = `(()=>{if(document.getElementById('room-big'))return;const s=document.createElement('style');s.id='room-big';s.textContent='html{scrollbar-width:none}::-webkit-scrollbar{display:none}*{cursor:url("data:image/svg+xml,${CURSOR}") 5 3,auto!important}';(document.head||document.documentElement).appendChild(s)})()`;
 setInterval(() => { if (activeProfile === 'netflix') browserEval(BIG_STYLE); }, 4000);
