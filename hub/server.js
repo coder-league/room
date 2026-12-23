@@ -339,6 +339,25 @@ async function closeProfile(profile) {
     await cdpRun(v.webSocketDebuggerUrl, [['Browser.close']]).catch(() => {});
   } catch {}
 }
+// send a key straight to the page in the monitor browser, so it works whichever window has focus
+async function pageKey(key, code, vk) {
+  try {
+    const t = (await cdpTargets(PROFILES[activeProfile].port))[0]; if (!t) return false;
+    const base = { key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk };
+    await cdpRun(t.webSocketDebuggerUrl, [['Input.dispatchKeyEvent', { type: 'keyDown', text: key, ...base }], ['Input.dispatchKeyEvent', { type: 'keyUp', ...base }]]);
+    return true;
+  } catch { return false; }
+}
+// make the whole browser window full screen, so the taskbar is hidden
+async function windowFullscreen(profile) {
+  try {
+    const port = PROFILES[profile].port;
+    const t = (await cdpTargets(port))[0]; if (!t) return;
+    const v = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) })).json();
+    const r = await cdpRun(v.webSocketDebuggerUrl, [['Browser.getWindowForTarget', { targetId: t.id }]]);
+    await cdpRun(v.webSocketDebuggerUrl, [['Browser.setWindowBounds', { windowId: r[0].windowId, bounds: { windowState: 'fullscreen' } }]]);
+  } catch {}
+}
 const tvUa = () => config.youtubeUserAgent || TV_UAS[uaIndex];
 // like the "youtube tv" browser extensions: only the request for youtube.com/tv says it is a tv.
 // the page itself still sees the real browser, so its scripts do not choke on a fake tizen or console.
@@ -383,6 +402,7 @@ async function showOnMonitor(url, profile = 'main') {
     if (!targets.length) { ytWs = null; await launchBrowser('youtube', 'about:blank'); }
     await ytAttach(); await ytGo();
     winCmd('focus youtube');
+    setTimeout(() => windowFullscreen('youtube'), 1500);
     if (!config.youtubeUserAgent) checkYoutubeTv(0);
     return;
   }
@@ -395,6 +415,7 @@ async function showOnMonitor(url, profile = 'main') {
     await cdpRun(targets[0].webSocketDebuggerUrl, [['Page.navigate', { url }], ['Page.bringToFront']]).catch(e => log(e.message));
   }
   winCmd('focus ' + profile);
+  setTimeout(() => windowFullscreen(profile), 1500);
 }
 // is youtube really showing its tv version? check the address and look for the desktop site's markers
 async function ytLooksRight() {
@@ -486,7 +507,7 @@ function handle(m, ws) {
     case 'home': return goHome();
     case 'browser-back': if (activeProfile === 'youtube') { winCmd('key 27'); return; } return browserEval('history.length>1?history.back():0');
     case 'size': touchTv(); return setSize(m.d > 0 ? 0.5 : -0.5);
-    case 'fullscreen': winCmd('key 70'); return; // the f key: full screen on netflix and youtube
+    case 'fullscreen': pageKey('f', 'KeyF', 70).then(ok => { if (!ok) winCmd('key 70'); }); return; // the f key: full screen on netflix and youtube
     case 'move': touchTv(); return winCmd(`move ${Math.round(m.dx)} ${Math.round(m.dy)}`);
     case 'click': touchTv(); return winCmd('click ' + (m.b === 'r' ? 'r' : 'l'));
     case 'scroll': return winCmd(`scroll ${Math.round(m.dy)} ${Math.round(m.dx || 0)}`);
