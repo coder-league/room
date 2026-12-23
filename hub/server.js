@@ -113,7 +113,20 @@ function setLightsFrom(entities) {
   const wanted = config.lights || [];
   const byId = new Map(entities.map(e => [e.entity_id, e]));
   if (wanted.length) {
-    state.lights = wanted.filter(w => byId.has(w.entity)).map(w => lightFromEntity(byId.get(w.entity), w.name));
+    // if home assistant renamed a light's id, find it again by its name
+    const pool = entities.filter(e => /^(light|switch)\./.test(e.entity_id));
+    const used = new Set(wanted.filter(w => byId.has(w.entity)).map(w => w.entity));
+    const fname = e => String(e.attributes.friendly_name || '').toLowerCase();
+    const found = wanted.map(w => {
+      if (byId.has(w.entity)) return byId.get(w.entity);
+      const n = String(w.name || '').toLowerCase(); if (!n) return null;
+      const free = pool.filter(e => !used.has(e.entity_id));
+      const hit = free.find(e => fname(e) === n) || free.find(e => fname(e).startsWith(n)) || free.find(e => e.entity_id.includes(n.replace(/\s+/g, '_')));
+      if (hit) { used.add(hit.entity_id); log(`light "${w.name}": ${w.entity} is gone, using ${hit.entity_id} (${fname(hit)}). update "entity" in config.json to fix this for good`); }
+      else log(`light "${w.name}": ${w.entity} not found. home assistant has: ` + pool.map(e => e.entity_id + ' (' + fname(e) + ')').join(', '));
+      return hit || null;
+    });
+    state.lights = wanted.map((w, i) => found[i] && lightFromEntity(found[i], w.name)).filter(Boolean);
   } else {
     state.lights = entities.filter(e => /^(light|switch)\./.test(e.entity_id)).map(e => lightFromEntity(e));
   }
